@@ -25,14 +25,26 @@ function fields({ roles, edition }) {
     ${edition ? `edition { title image { url } }` : ""}
     book { title slug image { url } ${contribs} }`;
 }
-function query(opts) {
+// Which books may appear on the site: Public (1) and Followers only (2).
+// Books marked Private (3) on Hardcover never show here.
+const SHOWN_PRIVACY = "[1, 2]";
+
+// Three ways of asking, tried in order:
+//  "me"       – your own library via your token (sees followers-only books)
+//  "uid"      – same, but looked up by your user id
+//  "username" – the public view of @alecsliu (public books only; last resort)
+function query(opts, scope) {
   const f = fields(opts);
-  return `query ($n: Int!, $u: citext!) {
-    read: user_books(where: { status_id: { _eq: 3 }, user: { username: { _eq: $u } } },
+  const priv = scope === "username" ? "" : `privacy_setting_id: { _in: ${SHOWN_PRIVACY} },`;
+  const who = scope === "uid" ? "user_id: { _eq: $uid }," : scope === "username" ? "user: { username: { _eq: $u } }," : "";
+  const lists = `
+    read: user_books(where: { status_id: { _eq: 3 }, ${who} ${priv} },
                      order_by: [{ last_read_date: desc_nulls_last }, { id: desc }], limit: $n) { ${f} }
-    reading: user_books(where: { status_id: { _eq: 2 }, user: { username: { _eq: $u } } },
-                        order_by: { id: desc }, limit: 5) { ${f} }
-  }`;
+    reading: user_books(where: { status_id: { _eq: 2 }, ${who} ${priv} },
+                        order_by: { id: desc }, limit: 5) { ${f} }`;
+  if (scope === "me") return `query ($n: Int!) { me { ${lists} } }`;
+  if (scope === "uid") return `query ($n: Int!, $uid: Int!) { ${lists} }`;
+  return `query ($n: Int!, $u: citext!) { ${lists} }`;
 }
 const VARIANTS = [
   { roles: true, edition: true },
@@ -79,26 +91,39 @@ function toBook(ub) {
 
 async function fetchHardcover() {
   const errors = [];
-  for (const v of VARIANTS) {
-    try {
-      const d = await hardcover(query(v), { n: NUM_BOOKS, u: USERNAME });
-      const read = (d.read || []).map(toBook).filter((b) => b.title)
-        .sort((a, b) => (b.finished || "").localeCompare(a.finished || "")).slice(0, NUM_BOOKS);
-      const reading = (d.reading || []).map(toBook).filter((b) => b.title);
-      return { read, reading };
-    } catch (e) {
-      if (/HARDCOVER_TOKEN/.test(e.message)) throw e;
-      errors.push(e.message);
+  let uid = null;
+  for (const scope of ["me", "uid", "username"]) {
+    if (scope === "uid") {
+      try {
+        const d = await hardcover("query { me { id } }", {});
+        uid = d.me && d.me[0] && d.me[0].id;
+        if (!uid) throw new Error("no user id");
+      } catch (e) { errors.push("uid lookup: " + e.message); continue; }
+    }
+    for (const v of VARIANTS) {
+      try {
+        const vars = scope === "me" ? { n: NUM_BOOKS } : scope === "uid" ? { n: NUM_BOOKS, uid } : { n: NUM_BOOKS, u: USERNAME };
+        let d = await hardcover(query(v, scope), vars);
+        if (scope === "me") d = (Array.isArray(d.me) ? d.me[0] : d.me) || {};
+        const read = (d.read || []).map(toBook).filter((b) => b.title)
+          .sort((a, b) => (b.finished || "").localeCompare(a.finished || "")).slice(0, NUM_BOOKS);
+        const reading = (d.reading || []).map(toBook).filter((b) => b.title);
+        if (!read.length && !reading.length) throw new Error("empty result");
+        return { read, reading, via: scope };
+      } catch (e) {
+        if (/HARDCOVER_TOKEN/.test(e.message)) throw e;
+        errors.push(scope + ": " + e.message);
+      }
     }
   }
   throw new Error(errors.join(" || "));
 }
 
 module.exports = async function handler(req, res) {
-  let books = [], reading = null, source = "hardcover", note = null;
+  let books = [], reading = null, source = "hardcover", note = null, via = null;
   try {
     const hc = await fetchHardcover();
-    books = hc.read; reading = hc.reading;
+    books = hc.read; reading = hc.reading; via = hc.via;
     if (!books.length) throw new Error("Hardcover returned no read books");
   } catch (e) {
     note = String(e.message || e);
@@ -112,5 +137,5 @@ module.exports = async function handler(req, res) {
     }
   }
   res.setHeader("Cache-Control", "s-maxage=3600, stale-while-revalidate=86400");
-  res.status(200).json({ source, note, reading, books });
+  res.status(200).json({ source, via, note, reading, books });
 };
