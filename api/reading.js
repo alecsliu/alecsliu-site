@@ -109,7 +109,7 @@ async function fetchHardcover() {
           .sort((a, b) => (b.finished || "").localeCompare(a.finished || "")).slice(0, NUM_BOOKS);
         const reading = (d.reading || []).map(toBook).filter((b) => b.title);
         if (!read.length && !reading.length) throw new Error("empty result");
-        return { read, reading, via: scope, tried: errors };
+        return { read, reading, via: scope };
       } catch (e) {
         if (/HARDCOVER_TOKEN/.test(e.message)) throw e;
         errors.push(scope + ": " + e.message);
@@ -124,7 +124,6 @@ module.exports = async function handler(req, res) {
   try {
     const hc = await fetchHardcover();
     books = hc.read; reading = hc.reading; via = hc.via;
-    if (req.query && req.query.debug) note = (hc.tried || []).join(" || ") || null;
     if (!books.length) throw new Error("Hardcover returned no read books");
   } catch (e) {
     note = String(e.message || e);
